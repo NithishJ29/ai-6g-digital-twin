@@ -7,6 +7,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128/examples/js/controls/OrbitControls.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script src="frontend/app.js"></script>
 
 <style>
 body {
@@ -18,6 +19,7 @@ body {
 
 /* LEFT: 3D VIEW */
 #scene-container {
+  position: relative;
   width:70%;
   height:100vh;
 }
@@ -48,6 +50,12 @@ body {
   background:#121a2a;
   padding:10px;
   border-radius:10px;
+  min-height:240px;
+}
+
+#chart-container canvas {
+  width:100%;
+  height:100%;
 }
 
 #tooltip {
@@ -59,17 +67,64 @@ body {
   font-size:12px;
   display:none;
 }
+
+#statusBadge {
+  margin-top:10px;
+  padding:8px 10px;
+  border-radius:8px;
+  display:inline-block;
+  font-size:12px;
+  font-weight:700;
+}
+
+#statusBadge.good {
+  background:#093b24;
+  color:#7cffb8;
+}
+
+#statusBadge.warning {
+  background:#4b3f0c;
+  color:#ffdd57;
+}
+
+#statusBadge.error {
+  background:#3b0f0f;
+  color:#ff7f7f;
+}
+
+#labels {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.user-label{
+  position: absolute;
+  transform: translate(-50%,-140%);
+  background: rgba(0,0,0,0.6);
+  color: #00ffff;
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
 </style>
 </head>
 
 <body>
 
-<div id="scene-container"></div>
+<div id="scene-container">
+  <div id="labels"></div>
+</div>
 
 <div id="dashboard">
   <div id="panel">
     <h2>6G Network KPIs</h2>
     <div id="stats"></div>
+    <div id="statusBadge" class="warning">Model: waiting for predictions</div>
 
     <h3>Legend</h3>
     <p style="color:#00ff00;">■ Good SINR</p>
@@ -157,6 +212,10 @@ function getColor(s){
 }
 
 function selectBest(u){
+  if(u.predictedGnb !== undefined && u.predictedGnb !== null){
+    return gNBs[u.predictedGnb] || null;
+  }
+
   let best=null,score=-Infinity;
   gNBs.forEach(g=>{
     let d=Math.hypot(u.x-g.x,u.z-g.z);
@@ -187,6 +246,13 @@ users.forEach(u=>{
   scene.add(m);
   meshes.push(m);
 
+  // create overlay label for this user
+  const lbl = document.createElement('div');
+  lbl.className = 'user-label';
+  lbl.innerHTML = 'gNB:-<br>-';
+  document.getElementById('labels').appendChild(lbl);
+  m.userData.label = lbl;
+
   const l=new THREE.Line(
     new THREE.BufferGeometry(),
     new THREE.LineBasicMaterial({color:0xffffff})
@@ -196,6 +262,10 @@ users.forEach(u=>{
 
   u.connectedTo=selectBest(u);
 });
+
+  if(window.startPredictionPolling){
+    startPredictionPolling(users,gNBs);
+  }
 
 // handover arrow
 function createArrow(from,to){
@@ -210,6 +280,9 @@ function createArrow(from,to){
 
 // ===== CHART =====
 let sinrData=[],labels=[];
+let chartIndex = 0;
+let modelStatus = 'waiting';
+const statusBadge = document.getElementById('statusBadge');
 const chart=new Chart(document.getElementById("sinrChart"),{
   type:'line',
   data:{
@@ -220,14 +293,26 @@ const chart=new Chart(document.getElementById("sinrChart"),{
       borderColor:'#00ffff',
       backgroundColor:'rgba(0,255,255,0.2)',
       fill:true,
-      tension:0.4
+      tension:0.4,
+      pointRadius: 3,
+      pointBackgroundColor: '#00ffff',
+      borderWidth: 2
     }]
   },
   options:{
+    maintainAspectRatio:false,
     plugins:{legend:{labels:{color:'white'}}},
     scales:{
-      x:{ticks:{color:'white'}},
-      y:{ticks:{color:'white'},min:0,max:10}
+      x:{
+        ticks:{color:'white', autoSkip:true, maxTicksLimit:10},
+        grid:{color:'rgba(255,255,255,0.08)'}
+      },
+      y:{
+        ticks:{color:'white'},
+        min:0,
+        max:10,
+        grid:{color:'rgba(255,255,255,0.08)'}
+      }
     }
   }
 });
@@ -280,6 +365,12 @@ function update(){
 }
 
 // ===== KPI =====
+function setStatus(state, text){
+  if(!statusBadge) return;
+  statusBadge.className = state;
+  statusBadge.innerText = text;
+}
+
 function updateKPIs(){
   let avgS=users.reduce((a,b)=>a+b.sinr,0)/users.length;
   let avgT=users.reduce((a,b)=>a+b.throughput,0)/users.length;
@@ -294,10 +385,46 @@ function updateKPIs(){
     "Handovers: "+totalHandovers+"<br>"+
     "Packet Loss: "+packetLoss.toFixed(2)+" %";
 
+  const hasPrediction = users.some(u => typeof u.predictionConfidence === 'number');
+  const hasAttempted = users.some(u => typeof u.predictedGnb !== 'undefined');
+  if(hasPrediction){
+    setStatus('good', 'Model: online');
+  } else if(hasAttempted){
+    setStatus('warning', 'Model: online, waiting for first results');
+  } else {
+    setStatus('warning', 'Model: waiting for predictions');
+  }
+
   sinrData.push(avgS.toFixed(2));
-  labels.push(labels.length);
+  labels.push((chartIndex++) + 's');
   if(sinrData.length>20){sinrData.shift();labels.shift();}
   chart.update();
+}
+
+// update overlay labels positions and content
+function updateLabels(){
+  const rect = renderer.domElement.getBoundingClientRect();
+  meshes.forEach(m=>{
+    const lbl = m.userData.label;
+    if(!lbl) return;
+    const pos = m.position.clone();
+    pos.project(camera);
+    // hide if behind camera
+    if(pos.z < -1 || pos.z > 1){
+      lbl.style.display = 'none';
+      return;
+    }
+    const x = rect.left + (0.5 + pos.x / 2) * rect.width;
+    const y = rect.top + (0.5 - pos.y / 2) * rect.height;
+    lbl.style.transform = 'translate(-50%,-140%)';
+    lbl.style.left = x + 'px';
+    lbl.style.top = y + 'px';
+    const u = m.userData;
+    const gnb = (typeof u.predictedGnb !== 'undefined' && u.predictedGnb !== null) ? u.predictedGnb : '-';
+    const conf = u.predictionConfidence ? ((u.predictionConfidence*100).toFixed(0)+'%') : '-';
+    lbl.innerHTML = 'gNB:' + gnb + '<br>' + conf;
+    lbl.style.display = '';
+  });
 }
 
 // ===== LOOP =====
@@ -306,6 +433,7 @@ function animate(){
   controls.update();
   update();
   updateKPIs();
+  updateLabels();
   renderer.render(scene,camera);
 }
 
